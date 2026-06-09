@@ -1,5 +1,6 @@
 import asyncio
 import http.server
+import json
 import os
 import queue
 import socketserver
@@ -18,6 +19,14 @@ _mic_queue: queue.Queue = queue.Queue()
 _connected = threading.Event()
 _replay: list = []  # frames prepended for listen() after a barge-in
 
+# Playback (server -> browser). TTS audio is sent to the browser and played
+# through Web Audio so the browser's AEC has a render reference for Strawberry's
+# own voice — otherwise echoCancellation can't cancel what it never played.
+_websocket = None              # current browser connection (for sending)
+_loop = None                   # the ws event loop, for cross-thread sends
+_drained = threading.Event()   # set when the browser reports playback finished
+_queued_seconds = 0.0          # audio duration sent since begin_playback()
+
 
 class _SilentHandler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
@@ -32,15 +41,31 @@ def _http_thread():
         httpd.serve_forever()
 
 
+def _handle_control(message: str):
+    """Handle a text control message from the browser."""
+    try:
+        msg = json.loads(message)
+    except (ValueError, TypeError):
+        return
+    if msg.get("type") == "drained":
+        _drained.set()
+
+
 async def _ws_handler(websocket):
+    global _websocket
     _connected.set()
+    _websocket = websocket
     log("ws", "browser connected")
     try:
         async for message in websocket:
             if isinstance(message, bytes):
                 _mic_queue.put(np.frombuffer(message, dtype=np.float32).copy())
+            else:
+                _handle_control(message)
     finally:
         _mic_queue.put(None)  # unblock any waiting read
+        _websocket = None
+        _drained.set()        # unblock any playback waiter on disconnect
         _connected.clear()
         log("ws", "browser disconnected")
 
@@ -49,6 +74,8 @@ def start():
     threading.Thread(target=_http_thread, daemon=True).start()
 
     async def _serve():
+        global _loop
+        _loop = asyncio.get_running_loop()
         async with websockets.serve(_ws_handler, "localhost", WS_PORT):
             await asyncio.Future()
 
@@ -94,3 +121,52 @@ def get_frame(timeout: float | None = None) -> np.ndarray | None:
         return _mic_queue.get() if timeout is None else _mic_queue.get(timeout=timeout)
     except queue.Empty:
         return None
+
+
+# --- playback: server -> browser --------------------------------------------
+
+def _schedule_send(payload):
+    """Send bytes/str to the browser from a sync thread. No-op if disconnected."""
+    ws, loop = _websocket, _loop
+    if ws is None or loop is None:
+        return
+    try:
+        asyncio.run_coroutine_threadsafe(ws.send(payload), loop)
+    except Exception:
+        pass
+
+
+def begin_playback():
+    """Reset playback state before streaming a new utterance's audio."""
+    global _queued_seconds
+    _queued_seconds = 0.0
+    _drained.clear()
+
+
+def send_audio(samples, sample_rate: int = 24000):
+    """Stream a TTS audio chunk to the browser to play (and use as AEC reference)."""
+    global _queued_seconds
+    arr = np.ascontiguousarray(np.asarray(samples, dtype=np.float32)).flatten()
+    _queued_seconds += len(arr) / sample_rate
+    _schedule_send(arr.tobytes())
+
+
+def flush():
+    """Mark end of utterance — the browser reports 'drained' once playback finishes."""
+    _schedule_send(json.dumps({"type": "flush"}))
+
+
+def stop_playback():
+    """Cancel any in-progress browser playback (barge-in)."""
+    _schedule_send(json.dumps({"type": "stop"}))
+    _drained.set()
+
+
+def queued_seconds() -> float:
+    """Audio duration (seconds) sent since the last begin_playback()."""
+    return _queued_seconds
+
+
+def wait_drained(timeout: float | None = None) -> bool:
+    """Block until the browser reports playback finished. Returns True if drained."""
+    return _drained.wait(timeout=timeout)
