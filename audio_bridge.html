@@ -47,12 +47,52 @@
 
   <script>
     const WS_URL = 'ws://localhost:8768';
+    const TTS_RATE = 24000; // Kokoro output sample rate
     let ws, audioCtx, processor, micStream;
+
+    // Playback state. TTS audio from the server is played here through Web Audio
+    // so the browser's echo canceller has a render reference for Strawberry's own
+    // voice — without it, echoCancellation can't cancel what it never played.
+    let playCtx, nextStartTime = 0, scheduled = [], drainTimer = null;
 
     function setStatus(msg, state) {
       document.getElementById('msg').textContent = msg;
       const dot = document.getElementById('dot');
       dot.className = 'dot' + (state === 'ok' ? ' active' : state === 'err' ? ' error' : '');
+    }
+
+    // Queue a TTS chunk for gapless playback, advancing a scheduling cursor.
+    function playChunk(float32) {
+      if (!playCtx) return;
+      const buf = playCtx.createBuffer(1, float32.length, TTS_RATE);
+      buf.copyToChannel(float32, 0);
+      const src = playCtx.createBufferSource();
+      src.buffer = buf;
+      src.connect(playCtx.destination);
+      const startAt = Math.max(playCtx.currentTime, nextStartTime);
+      src.start(startAt);
+      nextStartTime = startAt + buf.duration;
+      scheduled.push(src);
+      src.onended = () => { scheduled = scheduled.filter(s => s !== src); };
+    }
+
+    // Server says "flush": tell it once the queued audio has finished playing.
+    function notifyWhenDrained() {
+      if (!playCtx) return;
+      const remainingMs = Math.max(0, (nextStartTime - playCtx.currentTime) * 1000);
+      if (drainTimer) clearTimeout(drainTimer);
+      drainTimer = setTimeout(() => {
+        drainTimer = null;
+        if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'drained' }));
+      }, remainingMs + 50);
+    }
+
+    // Barge-in: stop everything queued immediately.
+    function stopPlayback() {
+      scheduled.forEach(s => { try { s.stop(); } catch (e) {} });
+      scheduled = [];
+      nextStartTime = playCtx ? playCtx.currentTime : 0;
+      if (drainTimer) { clearTimeout(drainTimer); drainTimer = null; }
     }
 
     async function connect() {
@@ -79,6 +119,13 @@
           audioCtx = new AudioContext({ sampleRate: 16000 });
           const source = audioCtx.createMediaStreamSource(micStream);
 
+          // Separate context at the TTS rate for playing Strawberry's voice. Created
+          // inside the click handler so the browser permits it to start, and resumed
+          // explicitly. Its output is what the mic's echo canceller cancels against.
+          playCtx = new AudioContext({ sampleRate: TTS_RATE });
+          if (playCtx.state === 'suspended') await playCtx.resume();
+          nextStartTime = playCtx.currentTime;
+
           // 1024 samples @ 16 kHz = 64 ms of audio per chunk.
           // Every 64 ms, onaudioprocess is fired and we send one chunk to server.
           processor = audioCtx.createScriptProcessor(1024, 1, 1);
@@ -98,11 +145,25 @@
         }
       };
 
+      // Server -> browser: binary = TTS audio to play; text = control message.
+      ws.onmessage = (e) => {
+        if (typeof e.data === 'string') {
+          let msg;
+          try { msg = JSON.parse(e.data); } catch (err) { return; }
+          if (msg.type === 'flush') notifyWhenDrained();
+          else if (msg.type === 'stop') stopPlayback();
+          return;
+        }
+        playChunk(new Float32Array(e.data));
+      };
+
       ws.onclose = () => {
         setStatus('Disconnected');
+        stopPlayback();
         if (processor)  { processor.disconnect(); processor = null; }
         if (micStream)  { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
         if (audioCtx)   { audioCtx.close(); audioCtx = null; }
+        if (playCtx)    { playCtx.close(); playCtx = null; }
         btn.disabled = false;
       };
 

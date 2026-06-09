@@ -8,7 +8,6 @@ warnings.filterwarnings("ignore")
 logging.disable(logging.CRITICAL)
 
 from kokoro import KPipeline
-import sounddevice as sd
 from faster_whisper import WhisperModel
 import numpy as np
 import json
@@ -367,14 +366,20 @@ def clean(text: str) -> str:
 
 
 def speak(text: str):
-    for _, (gs, ps, audio) in enumerate(tts(text, voice="af_heart")):
-        sd.play(audio, samplerate=24000)
-        try:
-            while sd.get_stream().active:
-                time.sleep(0.05)
-        except KeyboardInterrupt:
-            sd.stop()
-            raise
+    audio_ws.begin_playback()
+    try:
+        for _, _, audio in tts(text, voice="af_heart"):
+            audio_ws.send_audio(audio)
+        audio_ws.flush()
+        # Wait for the browser to finish playing. queued_seconds + guard is a hard
+        # fallback so we never hang if the browser doesn't report back.
+        deadline = time.monotonic() + audio_ws.queued_seconds() + 5.0
+        while not audio_ws.wait_drained(timeout=0.1):
+            if time.monotonic() > deadline:
+                break
+    except KeyboardInterrupt:
+        audio_ws.stop_playback()
+        raise
 
 
 def _barge_in_monitor(stop_event: threading.Event, barge_in: threading.Event, buf: list, tts_active: threading.Event):
@@ -515,17 +520,24 @@ def respond(text: str, history: list) -> str | None:
     synthesizer.start()
     barge_in_thread.start()
 
+    def _abort_for_barge_in():
+        audio_ws.stop_playback()
+        stop_event.set()
+        state.partial_reply = full_text or None
+        # prepend captured speech so listen() doesn't miss what the user said
+        audio_ws.replay(barge_in_buf)
+
+    audio_ws.begin_playback()
+    sent_any = False
     try:
+        # Stream synthesized chunks to the browser as they arrive; it queues them
+        # gaplessly and plays through its AEC render path.
         while True:
             try:
                 chunk = audio_queue.get(timeout=0.05)
             except queue.Empty:
                 if barge_in.is_set():
-                    sd.stop()
-                    stop_event.set()
-                    state.partial_reply = full_text or None
-                    # prepend captured speech so listen() doesn't miss what the user said
-                    audio_ws.replay(barge_in_buf)
+                    _abort_for_barge_in()
                     return None
                 continue
             if chunk is None:
@@ -534,15 +546,22 @@ def respond(text: str, history: list) -> str | None:
                 raise exc or RuntimeError("unknown producer error")
             stop_music()
             tts_active.set()
-            sd.play(chunk, samplerate=24000)
-            while sd.get_stream().active:
-                time.sleep(0.05)
+            sent_any = True
+            audio_ws.send_audio(chunk)
+
+        # All audio sent — wait for the browser to finish playing while staying
+        # responsive to barge-in. queued_seconds + guard is a hard fallback in
+        # case the browser never reports back.
+        if sent_any:
+            audio_ws.flush()
+            deadline = time.monotonic() + audio_ws.queued_seconds() + 5.0
+            while not audio_ws.wait_drained(timeout=0.05):
                 if barge_in.is_set():
-                    sd.stop()
-                    stop_event.set()
-                    state.partial_reply = full_text or None
-                    audio_ws.replay(barge_in_buf)
+                    _abort_for_barge_in()
                     return None
+                if time.monotonic() > deadline:
+                    log("ws", "playback drain timed out — continuing")
+                    break
 
         if state.signal:
             return state.signal
@@ -555,7 +574,7 @@ def respond(text: str, history: list) -> str | None:
             state.conversation.cancel_process()
         except Exception:
             pass
-        sd.stop()
+        audio_ws.stop_playback()
         producer.join()
         synthesizer.join()
 
